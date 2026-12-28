@@ -15,6 +15,7 @@ import ctypes
 import csv
 import http.client
 import io
+import ipaddress
 import json
 import os
 import re
@@ -31,6 +32,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.path.join(HERE, "config.json")
 STATE_PATH = os.path.join(HERE, "aegis_state.json")
 EVENTS_PATH = os.path.join(HERE, "aegis_events.jsonl")
+TRACE_PATH = os.path.join(HERE, "aegis_intel.json")
 HTML_PATH = os.path.join(HERE, "Aegis控制台.html")
 KEY_PATH = os.path.join(HERE, "aegis_control.key")
 CONTROL_KEY = ""
@@ -50,8 +52,20 @@ DEFAULT_CFG = {
         "relay_guard": {"path": r"D:\astra87\relay\guard.json", "tokensPerDay": 120000,
                         "sessionsPerDay": 40, "chatPerMinute": 12}
     },
-    "tunnel_baseline": []
+    "tunnel_baseline": [],
+    "trace": {
+        "enabled": True,
+        "auto_block": True,
+        "auto_block_score": 70,
+        "block_ttl_min": 60,
+        "relay_db": r"D:\astra87\relay\relay.db",
+        "import_relay": True,
+        "honeypot_paths": ["/__canary", "/__trap", "/api/__canary", "/api/__trap"],
+        "geo_api": "http://ip-api.com/json/{ip}?fields=status,message,country,regionName,city,isp,org,as,mobile,proxy,hosting,query&lang=zh-CN"
+    }
 }
+INTEL = {"ips": {}}
+_last_relay_import = [0.0]
 
 CORE_MODULES = ("port_fence", "tunnel_watch", "tunnel_probe", "relay_guard")
 ALL_MODULES = CORE_MODULES + ("surface_scan", "legacy_remote")
@@ -149,8 +163,8 @@ def add_event(level, msg, force_log=False):
         pass
 
 
-def incident(msg):
-    """外部诱导关闭 / 伪造控制请求：记事件 + 自锁。"""
+def incident(msg, meta=None, weight=45, force_block=False):
+    """外部诱导关闭 / 伪造控制请求：记事件 + 自锁 + TRACE 反溯记录。"""
     global LOCKDOWN_UNTIL, INCIDENTS, _last_incident_ts
     now = time.time()
     with LOCK:
@@ -158,6 +172,10 @@ def incident(msg):
         _last_incident_ts = now
         LOCKDOWN_UNTIL = now + 120.0
     add_event("CRIT", "未授权控制请求：" + msg + " → 已拒绝并自锁 120s", force_log=True)
+    try:
+        trace_note(meta, msg, weight=weight, force_block=force_block)
+    except Exception as e:
+        add_event("WARN", "TRACE 记录失败：" + str(e)[:80])
 
 
 # ------------------------------------------------------------------ 防火墙（端口护栏）
@@ -520,6 +538,7 @@ def worker():
     while True:
         try:
             refresh()
+            trace_maintain()
             if time.time() - _last_defender_check[0] > 120:
                 DEFENDER.update(scan_defender())
                 _last_defender_check[0] = time.time()
@@ -529,6 +548,367 @@ def worker():
 
 
 _last_defender_check = [0.0]
+
+
+# ------------------------------------------------------------------ TRACE 反入侵溯源 / 反定位 / 截断标记
+
+GEO_BUSY = set()
+
+
+def _ip_kind(ip):
+    try:
+        a = ipaddress.ip_address((ip or "").strip())
+    except Exception:
+        return "unknown"
+    if a.is_loopback:
+        return "loopback"
+    if a.is_private:
+        return "private"
+    return "public"
+
+
+def _trim_ip(s):
+    s = (s or "").strip()
+    if s.startswith("::ffff:"):
+        s = s[7:]
+    try:
+        ipaddress.ip_address(s)
+        return s
+    except Exception:
+        return ""
+
+
+def _trace_cfg():
+    t = CFG.get("trace") or {}
+    return t if isinstance(t, dict) else {}
+
+
+def _trace_save():
+    try:
+        _save_json(TRACE_PATH, INTEL)
+    except Exception:
+        pass
+
+
+def _trace_rec(ip):
+    """需持 LOCK 调用。"""
+    recs = INTEL.setdefault("ips", {})
+    rec = recs.get(ip)
+    if not rec:
+        rec = {"ip": ip, "kind": _ip_kind(ip), "via": "peer", "score": 0, "hits": 0,
+               "first": 0, "last": 0, "status": "watched", "tags": [], "evidence": [],
+               "geo": None, "hostname": ""}
+        recs[ip] = rec
+    return rec
+
+
+def _geo_lookup(ip):
+    """公网 IP 反定位：ip-api.com 免费接口（45 次/分），成功缓存；失败保留空。"""
+    tpl = _trace_cfg().get("geo_api") or DEFAULT_CFG["trace"]["geo_api"]
+    url = tpl.format(ip=ip)
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "ZOGOS-AEGIS/1.2"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            j = json.loads(r.read().decode("utf-8", "replace"))
+        if isinstance(j, dict) and j.get("status") == "success":
+            geo = {k: j.get(k) for k in ("country", "regionName", "city", "isp", "org", "as",
+                                          "mobile", "proxy", "hosting", "query")}
+            geo["src"] = "ip-api.com"
+            geo["ts"] = time.time()
+            return geo, ""
+        return None, str((j or {}).get("message") or "lookup failed")[:80]
+    except Exception as e:
+        return None, str(e)[:80]
+
+
+def _trace_enrich(ip):
+    """异步补全归属地 / 反查主机名 / 粗判是否代理机房。"""
+    if ip in GEO_BUSY:
+        return
+    GEO_BUSY.add(ip)
+    try:
+        with LOCK:
+            rec = _trace_rec(ip)
+            kind = rec["kind"]
+        if kind == "public":
+            geo, err = _geo_lookup(ip)
+            host = ""
+            try:
+                host = socket.gethostbyaddr(ip)[0]
+            except Exception:
+                pass
+            with LOCK:
+                rec = _trace_rec(ip)
+                if geo:
+                    rec["geo"] = geo
+                    rec["geo_err"] = ""
+                elif err:
+                    rec["geo_err"] = err
+                if host:
+                    rec["hostname"] = host
+                # 机房/代理 IP 加权（仅加一次）
+                if geo and not rec.get("geo_scored"):
+                    rec["geo_scored"] = True
+                    if geo.get("proxy") or geo.get("hosting"):
+                        rec["score"] = min(100, int(rec.get("score", 0)) + 15)
+                        if "机房/代理" not in rec["tags"]:
+                            rec["tags"].append("机房/代理")
+            _trace_save()
+        else:
+            host = ""
+            try:
+                host = socket.gethostbyaddr(ip)[0]
+            except Exception:
+                pass
+            if host:
+                with LOCK:
+                    _trace_rec(ip)["hostname"] = host
+    finally:
+        GEO_BUSY.discard(ip)
+
+
+def _trace_rule_name(ip):
+    return "AEGIS-TRACE-" + re.sub(r"[^0-9A-Za-z]", "_", ip)[:60]
+
+
+def block_ip(ip, reason="manual", minutes=60, auto=False):
+    """截断：写 Windows 防火墙入站拦截（管理员）或标记待提权；回环源只标记不可封。"""
+    ip = _trim_ip(ip)
+    if not ip:
+        return None, "非法 IP"
+    now = time.time()
+    kind = _ip_kind(ip)
+    minutes = max(1, min(72 * 60, int(minutes or 60)))
+    with LOCK:
+        rec = _trace_rec(ip)
+        rec["block_reason"] = str(reason)[:160]
+        rec["block_auto"] = bool(auto)
+        rec["blocked_at"] = now
+        rec["block_until"] = now + minutes * 60
+        if kind == "loopback":
+            rec["status"] = "marked"
+            rec["fw"] = False
+            rec["pending"] = False
+            rec["note"] = "回环/隧道后匿名源：无法按 IP 截断（封 127.0.0.1 等于封自己）"
+        else:
+            rec["status"] = "blocked"
+            rec["note"] = ""
+            if "待封禁" not in rec["tags"]:
+                rec["tags"].append("待封禁")
+    fw_ok = False
+    if kind in ("public", "private"):
+        if is_admin():
+            rule = _trace_rule_name(ip)
+            desc = ("ZOGOS AEGIS TRACE block " + str(reason)).replace("'", "")[:70]
+            script = (
+                "$ErrorActionPreference='Stop';"
+                "if(-not (Get-NetFirewallRule -DisplayName '%s' -ErrorAction SilentlyContinue)){"
+                "New-NetFirewallRule -DisplayName '%s' -Group '%s-TRACE' -Direction Inbound -Action Block "
+                "-RemoteAddress '%s' -Profile Any -Description '%s' | Out-Null};'OK'"
+                % (rule, rule, FW_GROUP, ip, desc))
+            rc, out, err = _ps(script, 25)
+            fw_ok = (rc == 0 and "OK" in out)
+        with LOCK:
+            rec = _trace_rec(ip)
+            rec["fw"] = fw_ok
+            rec["pending"] = (not fw_ok)
+            rec["rule"] = _trace_rule_name(ip)
+        _trace_save()
+        add_event("WARN", "TRACE 截断 %s（%s）：%s" % (
+            ip, ("自动" if auto else "手动") + " " + reason,
+            "已写入防火墙拦截规则" if fw_ok else "当前非管理员 → 待提权后生效"))
+    else:
+        _trace_save()
+        add_event("WARN", "TRACE 标记 %s（%s）：回环/隧道后匿名源，仅标记不封禁" % (ip, reason))
+    return rec, ""
+
+
+def unblock_ip(ip):
+    ip = _trim_ip(ip)
+    if not ip:
+        return None, "非法 IP"
+    with LOCK:
+        rec = _trace_rec(ip)
+        rule = rec.get("rule") or _trace_rule_name(ip)
+        was_blocked = rec.get("status") == "blocked"
+    if was_blocked and _ip_kind(ip) != "loopback" and is_admin():
+        _ps("Remove-NetFirewallRule -DisplayName '%s' -ErrorAction SilentlyContinue; 'OK'" % rule, 20)
+    with LOCK:
+        rec = _trace_rec(ip)
+        rec["status"] = "marked" if rec.get("tags") else "watched"
+        rec["block_until"] = 0
+        rec["fw"] = False
+        rec["pending"] = False
+        rec.pop("blocked_at", None)
+        if "待封禁" in rec["tags"]:
+            rec["tags"].remove("待封禁")
+    _trace_save()
+    add_event("INFO", "TRACE 解封 %s" % ip)
+    return rec, ""
+
+
+def mark_ip(ip, tag="重点观察"):
+    ip = _trim_ip(ip)
+    if not ip:
+        return None, "非法 IP"
+    with LOCK:
+        rec = _trace_rec(ip)
+        if tag and tag not in rec["tags"]:
+            rec["tags"].append(str(tag)[:20])
+        if rec.get("status") not in ("blocked",):
+            rec["status"] = "marked"
+    _trace_save()
+    add_event("INFO", "TRACE 标记 %s（%s）" % (ip, tag))
+    return rec, ""
+
+
+def trace_note(meta, reason, weight=45, force_block=False):
+    """记录一条入侵线索：确定可定位 IP（peer 优先，回环时取转发头并注明来源）、
+    计分、异步反定位、超阈值自动截断。"""
+    if not _trace_cfg().get("enabled", True):
+        return
+    meta = meta or {}
+    peer = _trim_ip(meta.get("peer", ""))
+    via = "socket"
+    ip = peer
+    if _ip_kind(peer) == "loopback":
+        cand = ""
+        fwd = meta.get("xff") or meta.get("xreal") or ""
+        for part in str(fwd).split(","):
+            c = _trim_ip(part)
+            if c:
+                cand = c
+                break
+        if cand:
+            ip = cand
+            via = "forwarded-head"
+        else:
+            ip = peer or "127.0.0.1"
+            via = "loopback-only"
+    now = time.time()
+    with LOCK:
+        # 合并转发头候选（记录 XFF 原文，UI 提示可伪造）
+        rec = _trace_rec(ip)
+        rec["via"] = via
+        rec["hits"] = int(rec.get("hits", 0)) + 1
+        if not rec.get("first"):
+            rec["first"] = now
+        rec["last"] = now
+        rec["score"] = min(100, int(rec.get("score", 0)) + int(weight))
+        rec["last_reason"] = str(reason)[:160]
+        while len(rec["evidence"]) >= 12:
+            rec["evidence"].pop(0)
+        rec["evidence"].append({
+            "ts": now, "reason": str(reason)[:140], "path": str(meta.get("path", ""))[:160],
+            "method": meta.get("method", "GET"), "host": str(meta.get("host", ""))[:80],
+            "ua": str(meta.get("ua", ""))[:160], "peer": peer, "xff": str(meta.get("xff", ""))[:120],
+        })
+        if via == "forwarded-head" and "转发头自称" not in rec["tags"]:
+            rec["tags"].append("转发头自称")
+        if rec["kind"] == "loopback" and "隧道后匿名" not in rec["tags"]:
+            rec["tags"].append("隧道后匿名")
+        if rec["kind"] == "private" and "内网设备" not in rec["tags"]:
+            rec["tags"].append("内网设备")
+        score = rec["score"]
+        status = rec.get("status", "watched")
+    _trace_save()
+    if _ip_kind(ip) == "public":
+        threading.Thread(target=_trace_enrich, args=(ip,), daemon=True).start()
+    tcfg = _trace_cfg()
+    thr = int(tcfg.get("auto_block_score", 70))
+    if (force_block or score >= thr) and tcfg.get("auto_block", True) and status != "blocked":
+        if _ip_kind(ip) in ("public", "private"):
+            block_ip(ip, "自动截断 score=%d %s" % (score, str(reason)[:60]),
+                     minutes=tcfg.get("block_ttl_min", 60), auto=True)
+
+
+def trace_maintain():
+    """worker 周期任务：到期自动解封 + 导入 relay 会话来源 IP（只读其 sqlite）。"""
+    now = time.time()
+    changed = False
+    with LOCK:
+        for ip, rec in list(INTEL.get("ips", {}).items()):
+            bu = float(rec.get("block_until") or 0)
+            if rec.get("status") == "blocked" and bu and bu < now and rec.get("block_auto"):
+                rec["status"] = "marked" if rec.get("tags") else "watched"
+                rec["block_until"] = 0
+                rec["fw"] = False
+                rec.pop("blocked_at", None)
+                changed = True
+                # 防火墙规则也要清（下面统一处理，不在锁内跑 PowerShell）
+    if changed:
+        for ip in [ip for ip, r in INTEL.get("ips", {}).items()
+                   if r.get("status") != "blocked" and r.get("rule") and is_admin()]:
+            _ps("Remove-NetFirewallRule -DisplayName '%s' -ErrorAction SilentlyContinue; 'OK'" % _trace_rule_name(ip), 20)
+            with LOCK:
+                _trace_rec(ip)["rule"] = ""
+        _trace_save()
+        add_event("INFO", "TRACE：到期自动解封已完成")
+    tcfg = _trace_cfg()
+    if tcfg.get("import_relay", True) and time.time() - _last_relay_import[0] > 300:
+        _last_relay_import[0] = time.time()
+        try:
+            trace_import_relay(tcfg.get("relay_db") or "")
+        except Exception:
+            pass
+
+
+def trace_import_relay(db_path):
+    """从 relay 的 sessions 表只读导入来源 IP（非回环的才算可定位线索）。"""
+    import sqlite3
+    if not db_path or not os.path.isfile(db_path):
+        return
+    uri = "file:%s?mode=ro" % db_path.replace("\\", "/").replace("?", "%3F").replace("#", "%23")
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=2)
+    except Exception:
+        return
+    try:
+        rows = con.execute(
+            "select ip, count(*), max(created) from sessions where created > ? group by ip",
+            (time.time() - 30 * 86400,)).fetchall()
+    except Exception:
+        rows = []
+    finally:
+        con.close()
+    new_ips = []
+    with LOCK:
+        for ip, cnt, last in rows:
+            ip = _trim_ip(ip)
+            if not ip or _ip_kind(ip) == "loopback":
+                continue
+            rec = _trace_rec(ip)
+            if not rec.get("first"):
+                rec["first"] = last or time.time()
+            rec["last"] = max(rec.get("last", 0), last or 0)
+            rec["hits"] = max(rec.get("hits", 0), int(cnt))
+            if "relay来访" not in rec["tags"]:
+                rec["tags"].append("relay来访")
+                rec["score"] = min(100, int(rec.get("score", 0)) + 5)
+                rec["last_reason"] = rec.get("last_reason") or "relay 会话来源（信息级，非攻击）"
+            new_ips.append(ip)
+    if new_ips:
+        _trace_save()
+        for ip in new_ips[:8]:
+            if _ip_kind(ip) == "public":
+                threading.Thread(target=_trace_enrich, args=(ip,), daemon=True).start()
+
+
+def trace_public():
+    """给 UI 的列表视图（按风险 + 最近活跃排序）。"""
+    order = {"blocked": 0, "marked": 1, "watched": 2}
+    now = time.time()
+    items = []
+    with LOCK:
+        for ip, rec in INTEL.get("ips", {}).items():
+            r = json.loads(json.dumps(rec, ensure_ascii=False))
+            r["block_left"] = max(0, int(float(r.get("block_until") or 0) - now)) if r.get("status") == "blocked" else 0
+            items.append(r)
+    items.sort(key=lambda x: (order.get(x.get("status"), 3), -int(x.get("score", 0)), -float(x.get("last", 0))))
+    return {"items": items[:60], "total": len(items),
+            "blocked": sum(1 for x in items if x.get("status") == "blocked"),
+            "marked": sum(1 for x in items if x.get("status") == "marked"),
+            "admin": is_admin(), "auto_block_score": int(_trace_cfg().get("auto_block_score", 70))}
 
 
 # ------------------------------------------------------------------ 请求处理
@@ -752,19 +1132,27 @@ class Handler(BaseHTTPRequestHandler):
     def _guard(self, is_post):
         ra = self.client_address[0] if self.client_address else ""
         host = self.headers.get("Host", "")
+        meta = {"peer": ra, "host": host, "path": self.path[:200],
+                "method": "POST" if is_post else "GET",
+                "ua": self.headers.get("User-Agent", "")[:200],
+                "xff": self.headers.get("X-Forwarded-For", "")[:160],
+                "xreal": self.headers.get("X-Real-IP", "")[:80]}
         if ra not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
-            incident("非回环来源 %s 访问 %s" % (ra, self.path))
+            incident("非回环来源 %s 访问 %s" % (ra, self.path), meta=meta, weight=50)
             self._json(403, {"ok": False, "error": "forbidden: non-loopback client"})
             return False
         if not _host_ok(host):
-            incident("Host 伪造/外部域名 %r 访问 %s" % (host, self.path))
+            incident("Host 伪造/外部域名 %r 访问 %s" % (host, self.path), meta=meta, weight=45)
             self._json(403, {"ok": False, "error": "forbidden: host not allowed"})
             return False
         path = self.path.split("?", 1)[0]
-        for k in ("/__admin", "/api/disable", "/.env", "/wp-admin", "/actuator", "/admin",
-                  "/api/shutdown", "/api/kill", "/api/off", "/api/auto-disable"):
+        traps = ("/__admin", "/api/disable", "/.env", "/wp-admin", "/actuator", "/admin",
+                 "/api/shutdown", "/api/kill", "/api/off", "/api/auto-disable")
+        traps += tuple(str(x) for x in (_trace_cfg().get("honeypot_paths") or []))
+        for k in traps:
             if path.lower().startswith(k):
-                incident("蜜罐/诱导关闭路径命中 %s" % path)
+                # 蜜标/诱导关闭路径：正常用户绝不会访问 → 单次即视为入侵，直接标记 + 截断
+                incident("蜜罐/诱导关闭路径命中 %s" % path, meta=meta, weight=70, force_block=True)
                 self._json(403, {"ok": False, "error": "forbidden: honeypot"})
                 return False
         # 控制密钥（v1.2）：只存在本地文件 aegis_control.key 与启动 URL 的 # 片段里，
@@ -773,7 +1161,7 @@ class Handler(BaseHTTPRequestHandler):
             gotk = self.headers.get("X-Aegis-Key") or ""
             if not (CONTROL_KEY and secrets.compare_digest(gotk, CONTROL_KEY)):
                 if is_post:
-                    incident("状态变更缺少/错误控制密钥（Host=%r path=%s）" % (host, path))
+                    incident("状态变更缺少/错误控制密钥（Host=%r path=%s）" % (host, path), meta=meta, weight=50)
                     self._json(403, {"ok": False, "error": "forbidden: control key required"})
                 else:
                     # GET 缺密钥只提示，不触发自锁（本地页面首次打开可从 127.0.0.1 的 JS 弹框输入）
@@ -784,16 +1172,16 @@ class Handler(BaseHTTPRequestHandler):
             if origin:
                 ok_origins = {"http://" + h for h in ALLOWED_HOSTS}
                 if origin.rstrip("/").lower() not in ok_origins:
-                    incident("跨源 POST（Origin=%s）" % origin[:80])
+                    incident("跨源 POST（Origin=%s）" % origin[:80], meta=meta, weight=40)
                     self._json(403, {"ok": False, "error": "forbidden: cross-origin"})
                     return False
             sfs = (self.headers.get("Sec-Fetch-Site") or "").lower()
             if sfs and sfs not in ("same-origin", "none"):
-                incident("Sec-Fetch-Site=%s 拒绝" % sfs)
+                incident("Sec-Fetch-Site=%s 拒绝" % sfs, meta=meta, weight=40)
                 self._json(403, {"ok": False, "error": "forbidden: fetch-site"})
                 return False
             if (self.headers.get("X-Aegis-Token") or "") != TOKEN:
-                incident("会话令牌缺失/错误（可能的外来诱导关闭尝试）")
+                incident("会话令牌缺失/错误（可能的外来诱导关闭尝试）", meta=meta, weight=45)
                 self._json(403, {"ok": False, "error": "forbidden: bad token"})
                 return False
         return True
@@ -829,6 +1217,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/session":
             self._json(200, {"ok": True, "token": TOKEN})
+            return
+        if path == "/api/intel":
+            self._json(200, {"ok": True, "data": trace_public()})
             return
         self._json(404, {"ok": False, "error": "not found"})
 
@@ -870,6 +1261,24 @@ class Handler(BaseHTTPRequestHandler):
             add_event("INFO", "手动触发暴露面巡检")
             self._json(200, {"ok": True, "data": build_status()})
             return
+        if path == "/api/intel/block":
+            rec, err = block_ip(str(body.get("ip", "")), "手动截断", minutes=int(body.get("minutes", 60)))
+            self._json(200 if rec else 400, {"ok": bool(rec), "error": err, "data": trace_public()})
+            return
+        if path == "/api/intel/unblock":
+            rec, err = unblock_ip(str(body.get("ip", "")))
+            self._json(200 if rec else 400, {"ok": bool(rec), "error": err, "data": trace_public()})
+            return
+        if path == "/api/intel/mark":
+            rec, err = mark_ip(str(body.get("ip", "")), str(body.get("tag", "重点观察")))
+            self._json(200 if rec else 400, {"ok": bool(rec), "error": err, "data": trace_public()})
+            return
+        if path == "/api/intel/enrich":
+            ip = _trim_ip(str(body.get("ip", "")))
+            if ip:
+                threading.Thread(target=_trace_enrich, args=(ip,), daemon=True).start()
+            self._json(200, {"ok": True, "data": trace_public()})
+            return
         self._json(404, {"ok": False, "error": "not found"})
 
     def do_PUT(self):
@@ -902,6 +1311,9 @@ def main():
         if not is_admin():
             # 非管理员启动且重启前占着防御：保留已勾选状态，UI 会如实显示“待提权”
             pass
+    ti = _load_json(TRACE_PATH, None)
+    if isinstance(ti, dict) and isinstance(ti.get("ips"), dict):
+        INTEL["ips"] = ti["ips"]
     port = int(CFG.get("port", 8788))
     for h in ("127.0.0.1:%d" % port, "localhost:%d" % port, "[::1]:%d" % port):
         ALLOWED_HOSTS.add(h.lower())
