@@ -119,6 +119,36 @@ body.locked .core-state{color:var(--red);text-shadow:0 0 22px rgba(255,56,96,.8)
 .stat.crit .v{color:var(--red);text-shadow:0 0 14px rgba(255,56,96,.55)}
 .stat .s{font-size:10px;color:var(--dim2);letter-spacing:.06em;margin-top:1px}
 
+/* ============ TRACE 反溯 ============ */
+.trace-panel{padding:0 0 4px;overflow:hidden}
+.trace-sum{display:flex;gap:22px;flex-wrap:wrap;padding:12px 16px;font:500 13px/1.5 "JetBrains Mono",Consolas,monospace;color:#9fc7d2;border-bottom:1px solid rgba(255,255,255,.06)}
+.trace-sum b{color:#25e6ff;font-size:15px}
+.trace-sum .warn{color:#ffb020}
+.trace-sum .hot{color:#ff6b8a}
+.trace-wrap{overflow-x:auto}
+.trace-tbl{width:100%;border-collapse:collapse;font-size:13px}
+.trace-tbl th{font:600 11px/1.4 "JetBrains Mono",Consolas,monospace;letter-spacing:.1em;color:#5f8794;text-align:left;padding:9px 12px;border-bottom:1px solid rgba(255,255,255,.06);white-space:nowrap}
+.trace-tbl td{padding:9px 12px;border-bottom:1px solid rgba(255,255,255,.05);vertical-align:top;color:#cfe9ef}
+.trace-tbl tr.blocked td{background:rgba(255,56,96,.07)}
+.trace-tbl .ip{font-family:"JetBrains Mono",Consolas,monospace;color:#e8fbff;font-weight:700;white-space:nowrap}
+.trace-tbl .ip small{display:block;font-weight:400;color:#6d8f9c;font-size:11px;margin-top:3px}
+.trace-tbl .geo{max-width:240px}
+.trace-tbl .geo small{color:#6d8f9c;display:block;font-size:11px;margin-top:2px;line-height:1.45}
+.trace-tbl .ev{max-width:280px;color:#9cc1cd;font-size:12px;line-height:1.5}
+.trace-tbl .ev small{display:block;color:#5f8794;font-size:11px;word-break:break-all}
+.t-badge{display:inline-block;padding:2px 8px;border-radius:4px;font:700 11px/1.5 "JetBrains Mono",Consolas,monospace;letter-spacing:.05em;white-space:nowrap}
+.t-badge.blocked{background:rgba(255,56,96,.18);color:#ff6b8a;border:1px solid rgba(255,56,96,.45)}
+.t-badge.marked{background:rgba(255,176,32,.14);color:#ffc355;border:1px solid rgba(255,176,32,.4)}
+.t-badge.watched{background:rgba(37,230,255,.1);color:#7ee7ff;border:1px solid rgba(37,230,255,.3)}
+.t-badge.pending{background:rgba(255,176,32,.08);color:#ffb020;border:1px dashed rgba(255,176,32,.55);margin-top:4px}
+.t-tags{margin:5px 0 0;display:flex;gap:4px;flex-wrap:wrap}
+.t-tags span{font-size:10px;padding:1px 5px;border-radius:3px;background:rgba(255,255,255,.06);color:#8fb4c0}
+.t-actions{white-space:nowrap}
+.t-actions button{background:transparent;border:1px solid rgba(37,230,255,.35);color:#8fecff;font:600 11px/1.4 "JetBrains Mono",Consolas,monospace;padding:3px 7px;border-radius:4px;cursor:pointer;margin:0 4px 4px 0}
+.t-actions button.danger{border-color:rgba(255,56,96,.55);color:#ff7d97}
+.t-actions button:disabled{opacity:.35;cursor:default}
+.trace-empty{text-align:center;color:#5f8794;padding:18px!important}
+
 /* ============ 模块矩阵 ============ */
 .sec-head{display:flex;align-items:baseline;gap:12px;margin:22px 2px 12px;flex-wrap:wrap}
 .sec-head h2{margin:0;font-size:17px;letter-spacing:.3em;color:#eafcff;font-weight:700}
@@ -349,6 +379,19 @@ body.locked .core-state{color:var(--red);text-shadow:0 0 22px rgba(255,56,96,.8)
       <span class="hint">点击右侧开关 = 关闭 / 开启单个防御 · 只影响自己建的规则</span>
     </div>
     <section class="mod-grid" id="modGrid"></section>
+
+    <!-- ============ TRACE 反入侵反溯 ============ -->
+    <div class="sec-head">
+      <h2>TRACE 反入侵反溯</h2><span class="en">// ATTRIBUTION &amp; CUTOFF</span>
+      <span class="hint" id="traceHint">守卫拦截 / 蜜标命中 → 反查 IP 归属与风险 → 超阈值自动截断并标记</span>
+    </div>
+    <section class="panel trace-panel">
+      <div class="trace-sum" id="traceSum"></div>
+      <div class="trace-wrap"><table class="trace-tbl">
+        <thead><tr><th>来源 IP / 线索</th><th>归属反定位</th><th>风险分</th><th>命中</th><th>状态</th><th>最近证据</th><th>处置</th></tr></thead>
+        <tbody id="traceBody"><tr><td colspan="7" class="trace-empty">暂无入侵线索 — 守卫拦截、蜜标命中或 relay 来访会自动入档</td></tr></tbody>
+      </table></div>
+    </section>
 
     <!-- ============ 拓扑 + 终端 ============ -->
     <section class="grid2">
@@ -612,6 +655,109 @@ function pollEvents(){
     if (j && j.ok){ (j.events || []).forEach(appendEvent); }
   }).catch(function(){});
 }
+
+/* =====================================================================
+   TRACE 反入侵反溯
+   ===================================================================== */
+var INTEL = null;
+function demoIntel(){
+  var now = Date.now() / 1000;
+  return {admin:true, auto_block_score:70, total:2, blocked:1, marked:1, items:[
+    {ip:"203.0.113.47", kind:"public", via:"forwarded-head", score:85, hits:3, status:"blocked", fw:true, block_left:2980,
+     tags:["转发头自称"],
+     geo:{country:"荷兰", regionName:"北荷兰", city:"阿姆斯特丹", isp:"Example Hosting", as:"AS64500 ExampleNet", hosting:true, proxy:false, src:"DEMO"},
+     last:now-120, evidence:[{ts:now-120, reason:"蜜罐/诱导关闭路径命中 /api/disable", path:"/api/disable", method:"GET", ua:"curl/8.5"}]},
+    {ip:"198.51.100.23", kind:"public", via:"socket", score:45, hits:1, status:"marked", tags:["机房/代理", "重点观察"],
+     geo:{country:"美国", regionName:"加州", city:"洛杉矶", isp:"Example Cloud", as:"AS64501 CloudNet", hosting:true, proxy:false, src:"DEMO"},
+     last:now-600, evidence:[{ts:now-600, reason:"Host 伪造/外部域名", path:"/api/status", method:"GET", ua:"python-requests/2.31"}]}
+  ]};
+}
+function renderTrace(d){
+  if (!d) return;
+  INTEL = d;
+  var sum = $("traceSum"); if (!sum) return;
+  sum.innerHTML = '在档线索 <b>' + (d.total || 0) + '</b>　已截断 <b class="hot">' + (d.blocked || 0) + '</b>　已标记 <b class="warn">' + (d.marked || 0) + '</b>　自动截断阈值 <b>' + (d.auto_block_score || 70) + '</b>　' +
+    (DEMO ? '<span class="warn">DEMO 演示数据 · 非真实防护</span>'
+          : (d.admin ? '<span style="color:#7ee7ff">管理员：截断立即写防火墙</span>' : '<span class="warn">当前非管理员：截断记为「待提权」</span>'));
+  var hint = $("traceHint");
+  if (hint) hint.textContent = DEMO ? "演示数据 · 非真实防护" : "守卫拦截 / 蜜标命中 → 反查 IP 归属与风险 → 超阈值自动截断并标记";
+  var tb = $("traceBody"); if (!tb) return;
+  var items = d.items || [];
+  if (!items.length){
+    tb.innerHTML = '<tr><td colspan="7" class="trace-empty">暂无入侵线索 — 守卫拦截、蜜标命中或 relay 来访会自动入档</td></tr>';
+    return;
+  }
+  var html = "";
+  items.forEach(function(it){
+    var g = it.geo || {};
+    var geoHtml;
+    if (it.kind === "public"){
+      if (g.country || g.city){
+        geoHtml = esc([g.country, g.regionName, g.city].filter(Boolean).join(" · ")) +
+          '<small>' + esc(g.isp || "") + (g.as ? ' · ' + esc(g.as) : '') + '</small>' +
+          (g.hosting || g.proxy ? '<small style="color:#ffb020">⚠ 机房/代理出口</small>' : '');
+      } else {
+        geoHtml = '<span style="color:#6d8f9c">' + (it.geo_err ? '反查失败：' + esc(it.geo_err) : '反查中…') + '</span>';
+      }
+    } else if (it.kind === "private"){
+      geoHtml = '<span style="color:#ffc355">局域网设备</span>' + (it.hostname ? '<small>' + esc(it.hostname) + '</small>' : '');
+    } else if (it.kind === "loopback"){
+      geoHtml = '<span style="color:#9cc1cd">回环 · 隧道后匿名源</span><small>经 TCP 隧道转发时看不到真实公网 IP，只能标记不能按 IP 封</small>';
+    } else {
+      geoHtml = '<span style="color:#6d8f9c">未知来源</span>';
+    }
+    var st;
+    if (it.status === "blocked"){
+      st = '<span class="t-badge blocked">已截断 ×' + Math.max(1, Math.round((it.block_left || 0) / 60)) + '分</span>' +
+           (it.fw ? '' : '<br><span class="t-badge pending">待管理员提权</span>');
+    } else if (it.status === "marked"){
+      st = '<span class="t-badge marked">已标记</span>';
+    } else {
+      st = '<span class="t-badge watched">观察中</span>';
+    }
+    var tags = (it.tags || []).map(function(t){ return '<span>' + esc(t) + '</span>'; }).join('');
+    var ev = (it.evidence && it.evidence.length) ? it.evidence[it.evidence.length - 1] : null;
+    var evHtml = ev ? esc(ev.reason || "") + '<small>' + esc((ev.method || "") + ' ' + (ev.path || "")) + (ev.ua ? ' · ' + esc(ev.ua) : '') + '</small>'
+                    : '<span style="color:#5f8794">—</span>';
+    var dis = DEMO ? ' disabled' : '';
+    var acts = '';
+    if (it.status !== "blocked" && it.kind !== "loopback") acts += '<button class="danger" data-intel-act="block" data-ip="' + esc(it.ip) + '"' + dis + '>截断</button>';
+    if (it.status !== "blocked") acts += '<button data-intel-act="mark" data-ip="' + esc(it.ip) + '"' + dis + '>标记</button>';
+    if (it.status === "blocked") acts += '<button data-intel-act="unblock" data-ip="' + esc(it.ip) + '"' + dis + '>解封</button>';
+    if (it.kind === "public" && !g.country && !it.geo_err) acts += '<button data-intel-act="enrich" data-ip="' + esc(it.ip) + '"' + dis + '>反查</button>';
+    html += '<tr class="' + (it.status === "blocked" ? "blocked" : "") + '">' +
+      '<td class="ip">' + esc(it.ip) + '<small>' + (it.via === "forwarded-head" ? "来自转发头（可伪造）" : it.via === "socket" ? "socket 直连对端" : "仅回环可见") + '</small></td>' +
+      '<td class="geo">' + geoHtml + '</td>' +
+      '<td><b style="color:' + (it.score >= 70 ? "#ff6b8a" : it.score >= 40 ? "#ffb020" : "#7ee7ff") + ';font-family:monospace">' + (it.score || 0) + '</b></td>' +
+      '<td>' + (it.hits || 0) + '</td>' +
+      '<td>' + st + '<div class="t-tags">' + tags + '</div></td>' +
+      '<td class="ev">' + evHtml + '</td>' +
+      '<td class="t-actions">' + acts + '</td></tr>';
+  });
+  tb.innerHTML = html;
+}
+function fetchIntel(){
+  if (DEMO){ renderTrace(demoIntel()); return; }
+  getJSON("/api/intel").then(function(j){ if (j && j.ok) renderTrace(j.data); }).catch(function(){});
+}
+function intelAct(act, ip){
+  if (DEMO || !ip) return;
+  var path = {block:"/api/intel/block", unblock:"/api/intel/unblock", mark:"/api/intel/mark", enrich:"/api/intel/enrich"}[act];
+  if (!path) return;
+  if (!AEGIS_KEY){ askKey(); if (!AEGIS_KEY){ toast("缺少控制密钥", "bad"); return; } }
+  fetch(path, {method:"POST", headers:{"Content-Type":"application/json","X-Aegis-Token":TOKEN,"X-Aegis-Key":AEGIS_KEY},
+               body: JSON.stringify({ip: ip, minutes: 60})})
+    .then(function(r){ return r.json(); })
+    .then(function(j){
+      if (j && j.ok){ if (j.data) renderTrace(j.data); if (act === "enrich") setTimeout(fetchIntel, 2500); }
+      else toast((j && j.error) || "操作被拒绝", "bad");
+    })
+    .catch(function(){ toast("TRACE 接口不可达", "bad"); });
+}
+document.addEventListener("click", function(e){
+  var b = e.target && e.target.closest ? e.target.closest("[data-intel-act]") : null;
+  if (b) intelAct(b.getAttribute("data-intel-act"), b.getAttribute("data-ip"));
+});
 
 /* =====================================================================
    事件流渲染
@@ -942,10 +1088,13 @@ function boot(){
     $("bDemo").style.display = "none";
     refresh();
     pollEvents();
+    fetchIntel();
     setInterval(refresh, 2200);
     setInterval(pollEvents, 1500);
+    setInterval(fetchIntel, 3000);
   } else {
     initDemo();
+    fetchIntel();
   }
   // 倒计时结束后刷新
   setInterval(function(){ if (S && S.lockdown_until && S.lockdown_until * 1000 <= Date.now() && isLocked() === false) { /* noop */ } }, 1000);
