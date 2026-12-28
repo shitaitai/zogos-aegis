@@ -19,6 +19,11 @@ body{overflow-x:hidden}
 #bg{position:fixed;inset:0;width:100vw;height:100vh;z-index:0;opacity:.55}
 .scanlines{position:fixed;inset:0;z-index:1;pointer-events:none;background:repeating-linear-gradient(0deg,rgba(0,0,0,0) 0 2px,rgba(0,0,0,.16) 2px 3px);mix-blend-mode:multiply;opacity:.55}
 .vignette{position:fixed;inset:0;z-index:1;pointer-events:none;background:radial-gradient(ellipse at 50% 35%,rgba(0,0,0,0) 40%,rgba(0,0,0,.62) 100%)}
+#demoWm{display:none;position:fixed;inset:0;z-index:4;pointer-events:none;align-items:center;justify-content:center}
+#demoWm span{font-size:min(8vw,110px);font-weight:900;letter-spacing:.28em;color:rgba(255,255,255,.055);border:6px solid rgba(255,255,255,.055);padding:10px 30px;white-space:nowrap;transform:rotate(-24deg)}
+body.demo #demoWm{display:flex}
+body.demo .badge.demo{border-color:rgba(255,176,32,.8);color:#ffd27a}
+body.demo .badge.demo i{background:#ffb020}
 #app{position:relative;z-index:2;max-width:1280px;margin:0 auto;padding:16px 18px 46px}
 ::selection{background:rgba(37,230,255,.35)}
 
@@ -234,6 +239,7 @@ body.locked .core-state{color:var(--red);text-shadow:0 0 22px rgba(255,56,96,.8)
 <canvas id="bg"></canvas>
 <div class="scanlines"></div>
 <div class="vignette"></div>
+<div id="demoWm"><span>DEMO · 演示数据 · 非真实防护</span></div>
 <script>window.__AEGIS__ = {"token": "__AEGIS_TOKEN__"};</script>
 
 <div id="app">
@@ -390,6 +396,22 @@ body.locked .core-state{color:var(--red);text-shadow:0 0 22px rgba(255,56,96,.8)
 var LIVE = (location.protocol === "http:" && /^(127\.0\.0\.1|localhost|\[::1\]|::1)$/.test(location.hostname)
             && window.__AEGIS__ && window.__AEGIS__.token && window.__AEGIS__.token.length > 20);
 var TOKEN = (window.__AEGIS__ && window.__AEGIS__.token) || "";
+/* 控制密钥（v1.2）：不在 HTTP 响应里下发，只在启动脚本打开的 URL # 片段 / 本地 aegis_control.key 文件里 */
+var AEGIS_KEY = "";
+var askingKey = false;
+try {
+  var _km = location.hash.match(/[#&]k=([^&]+)/);
+  if (_km) { AEGIS_KEY = decodeURIComponent(_km[1]); sessionStorage.setItem("aegis_key", AEGIS_KEY); }
+  else { AEGIS_KEY = sessionStorage.getItem("aegis_key") || ""; }
+} catch (e) {}
+function askKey(){
+  if (askingKey) return false;
+  askingKey = true;
+  var v = window.prompt("请输入控制密钥（本机 aegis_control.key 的内容；用启动脚本打开会自动带上）", AEGIS_KEY || "");
+  askingKey = false;
+  if (v && v.trim()){ AEGIS_KEY = v.trim(); try { sessionStorage.setItem("aegis_key", AEGIS_KEY); } catch (e) {} return true; }
+  return false;
+}
 var S = null;            // 最近一次 status
 var lastSeq = 0;         // 事件游标
 var busy = false;        // 正在提交
@@ -494,6 +516,7 @@ function demoSnapshot(){
 }
 function initDemo(){
   DEMO = true;
+  document.body.classList.add("demo");
   demoState = {master:false, elevated:true, port_fence:false, legacy_remote:false, tunnel_watch:false, tunnel_probe:false, relay_guard:false,
     incidents:0, seq:0, lockdownUntil:0, policyPorts:{pf:[445,135,139,5040,5357,7680,59869,39171,39172,39173,7790], lr:[3389,4899]}};
   $("bDemo").style.display = "inline-flex";
@@ -548,8 +571,9 @@ function demoAct(path, body){
 function apiPost(path, body){
   if (busy) return;
   if (DEMO){ demoAct(path, body || {}); return; }
+  if (!AEGIS_KEY){ askKey(); if (!AEGIS_KEY){ toast("缺少控制密钥：请输入 aegis_control.key 的内容", "bad"); return; } }
   busy = true; render();
-  fetch(path, {method:"POST", headers:{"Content-Type":"application/json","X-Aegis-Token":TOKEN},
+  fetch(path, {method:"POST", headers:{"Content-Type":"application/json","X-Aegis-Token":TOKEN,"X-Aegis-Key":AEGIS_KEY},
                body: JSON.stringify(body || {})})
     .then(function(r){ return r.json().then(function(j){ return {r:r, j:j}; }); })
     .then(function(x){
@@ -557,6 +581,7 @@ function apiPost(path, body){
       if (!x.j.ok){
         toast(x.j.error || ("请求被拒绝 (" + x.r.status + ")"), "bad");
         if (x.r.status === 423 && x.j.retry_after) startLockdown(x.j.retry_after);
+        if (x.r.status === 403 && /control key/i.test(x.j.error || "")) askKey();
         refresh();
         return;
       }
@@ -564,15 +589,26 @@ function apiPost(path, body){
     })
     .catch(function(){ busy = false; toast("防御核心不可达（本机服务可能已停止）", "bad"); });
 }
+function getJSON(url){
+  return fetch(url, {headers:{"X-Aegis-Key":AEGIS_KEY || ""}}).then(function(r){
+    if (r.status === 403){
+      return r.json().then(function(j){
+        if (j && j.need_key && !askingKey && askKey()) return getJSON(url);
+        throw new Error("key");
+      });
+    }
+    return r.json();
+  });
+}
 function refresh(){
   if (DEMO){ demoRefresh(); return; }
-  fetch("/api/status").then(function(r){ return r.json(); }).then(function(j){
+  getJSON("/api/status").then(function(j){
     if (j && j.ok){ S = j.data; render(); }
   }).catch(function(){});
 }
 function pollEvents(){
   if (DEMO) return;
-  fetch("/api/events?since=" + lastSeq).then(function(r){ return r.json(); }).then(function(j){
+  getJSON("/api/events?since=" + lastSeq).then(function(j){
     if (j && j.ok){ (j.events || []).forEach(appendEvent); }
   }).catch(function(){});
 }
@@ -656,7 +692,7 @@ function render(){
   if (!S) return;
   var st = S.stats, now = Date.now()/1000;
   var locked = isLocked();
-  document.body.classList.toggle("armed", !!S.master && !locked);
+  document.body.classList.toggle("armed", !!S.master && !!S.elevated && !locked);
   document.body.classList.toggle("locked", locked);
 
   /* 顶栏 */
@@ -682,11 +718,16 @@ function render(){
     csub.textContent = "自锁守卫已介入 · 变更冻结";
     btn.disabled = true; btn.className = "master-btn"; btn.textContent = "已自锁 · 请等待";
     meta.innerHTML = '<b>⛔</b> 检测到外部诱导关闭 / 伪造请求，所有状态变更已冻结';
-  } else if (S.master){
-    cs.childNodes[0].nodeValue = "ARMED";
-    csub.textContent = S.elevated ? "防御协议运行中" : "防御已勾选 · 待管理员提权";
+  } else if (S.master && S.elevated){
+    cs.childNodes[0].nodeValue = DEMO ? "DEMO" : "ARMED";
+    csub.textContent = DEMO ? "演示模拟 · 非真实防护" : "防御协议运行中";
     btn.disabled = busy; btn.className = "master-btn off"; btn.textContent = busy ? "同步中…" : "解除防御";
-    meta.innerHTML = '总闸 <b>ON</b> · 护栏 + 哨兵 + 巡检已武装 · 解除需在本机面板点一次';
+    meta.innerHTML = '总闸 <b>ON</b> · 护栏 + 哨兵 + 体检 + 中转护栏已武装 · 解除需在本机面板点一次';
+  } else if (S.master && !S.elevated){
+    cs.childNodes[0].nodeValue = "PENDING";
+    csub.textContent = "已勾选 · 未提权 = 防火墙规则未生效";
+    btn.disabled = busy; btn.className = "master-btn off"; btn.textContent = busy ? "同步中…" : "解除防御";
+    meta.innerHTML = '总闸 <b>ON</b> 但当前会话无管理员权限：端口护栏 rules=<b>0</b>（请用「以管理员身份启动Aegis.bat」）';
   } else {
     cs.childNodes[0].nodeValue = "STANDBY";
     csub.textContent = "防御协议未启动";
