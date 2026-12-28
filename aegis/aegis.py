@@ -32,6 +32,8 @@ CFG_PATH = os.path.join(HERE, "config.json")
 STATE_PATH = os.path.join(HERE, "aegis_state.json")
 EVENTS_PATH = os.path.join(HERE, "aegis_events.jsonl")
 HTML_PATH = os.path.join(HERE, "Aegis控制台.html")
+KEY_PATH = os.path.join(HERE, "aegis_control.key")
+CONTROL_KEY = ""
 FW_GROUP = "ZOGOS-AEGIS"
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
@@ -746,7 +748,7 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, code, obj):
         self._send(code, json.dumps(obj, ensure_ascii=False))
 
-    # ---- 守卫：来源 / Host（防 DNS rebinding）/ 蜜罐路径
+    # ---- 守卫：来源 / Host（防 DNS rebinding）/ 蜜罐路径 / 控制密钥
     def _guard(self, is_post):
         ra = self.client_address[0] if self.client_address else ""
         host = self.headers.get("Host", "")
@@ -764,6 +766,18 @@ class Handler(BaseHTTPRequestHandler):
             if path.lower().startswith(k):
                 incident("蜜罐/诱导关闭路径命中 %s" % path)
                 self._json(403, {"ok": False, "error": "forbidden: honeypot"})
+                return False
+        # 控制密钥（v1.2）：只存在本地文件 aegis_control.key 与启动 URL 的 # 片段里，
+        # 永远不由 HTTP 下发。隧道/本机 SSRF 即使伪造 Host + 偷到页面 token，也拿不到它。
+        if path.startswith("/api/"):
+            gotk = self.headers.get("X-Aegis-Key") or ""
+            if not (CONTROL_KEY and secrets.compare_digest(gotk, CONTROL_KEY)):
+                if is_post:
+                    incident("状态变更缺少/错误控制密钥（Host=%r path=%s）" % (host, path))
+                    self._json(403, {"ok": False, "error": "forbidden: control key required"})
+                else:
+                    # GET 缺密钥只提示，不触发自锁（本地页面首次打开可从 127.0.0.1 的 JS 弹框输入）
+                    self._json(403, {"ok": False, "error": "control key required", "need_key": True})
                 return False
         if is_post:
             origin = self.headers.get("Origin", "")
@@ -866,10 +880,20 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global CFG
+    global CFG, CONTROL_KEY
     CFG = _load_json(CFG_PATH, DEFAULT_CFG)
     for k, v in DEFAULT_CFG.items():
         CFG.setdefault(k, v)
+    # 控制密钥：本地文件，仅主人可读（含 # 片段启动 URL 由启动脚本拼好）
+    try:
+        with open(KEY_PATH, "r", encoding="utf-8") as f:
+            CONTROL_KEY = f.read().strip()
+    except Exception:
+        CONTROL_KEY = ""
+    if len(CONTROL_KEY) < 16:
+        CONTROL_KEY = secrets.token_urlsafe(24)
+        with open(KEY_PATH, "w", encoding="utf-8") as f:
+            f.write(CONTROL_KEY)
     st = _load_json(STATE_PATH, None)
     if isinstance(st, dict) and isinstance(st.get("modules"), dict):
         STATE.update(st)
