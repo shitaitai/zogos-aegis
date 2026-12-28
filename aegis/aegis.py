@@ -446,6 +446,17 @@ def refresh(force_scan=False):
             add_event("WARN", err)
         else:
             tl = eval_tunnels(raw)
+            # 先把体检结果挂好，再原子替换 SNAP，避免状态轮询看到"没体检"的闪烁
+            with LOCK:
+                tp_now = STATE["modules"].get("tunnel_probe")
+            if tp_now and tl:
+                try:
+                    _pr = run_probes(tl)
+                    for _t in tl:
+                        if _t.get("name") in _pr:
+                            _t["probe"] = _pr[_t["name"]]
+                except Exception:
+                    pass
             with LOCK:
                 SNAP["tunnels"] = tl
                 SNAP["tunnel_error"] = None
@@ -462,7 +473,7 @@ def refresh(force_scan=False):
     with LOCK:
         tp_on = STATE["modules"].get("tunnel_probe")
         cur_tunnels = list(SNAP["tunnels"])
-    if tp_on and cur_tunnels:
+    if tp_on and cur_tunnels and any(t.get("online") and not t.get("probe") for t in cur_tunnels):
         probes = run_probes(cur_tunnels)
         allowed = set(int(x) for x in CFG.get("policy", {}).get("tunnel_probe", {}).get("allowed_open_ports", []) if str(x).isdigit())
         with LOCK:
@@ -472,6 +483,10 @@ def refresh(force_scan=False):
                 p = probes.get(t.get("name"))
                 if p is not None:
                     t["probe"] = p
+    if tp_on and cur_tunnels:
+        allowed = set(int(x) for x in CFG.get("policy", {}).get("tunnel_probe", {}).get("allowed_open_ports", []) if str(x).isdigit())
+        with LOCK:
+            SNAP["probe_checked"] = SNAP.get("probe_checked") or now
             seen = SNAP.setdefault("_probe_warned", set())
             for t in SNAP["tunnels"]:
                 p = t.get("probe") or {}
