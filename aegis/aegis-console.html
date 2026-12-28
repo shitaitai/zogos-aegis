@@ -400,6 +400,7 @@ var DEMO = !LIVE;
 
 function $(id){ return document.getElementById(id); }
 function esc(s){ return String(s == null ? "" : s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
+function probeLabel(p){ if(!p) return ""; var s=p.state, c=p.code||0; if(s==="auth") return c+" 需令牌✓"; if(s==="open") return c+" 公开响应!"; if(s==="err") return "HTTP "+c; if(s==="down") return "本地未监听"; if(s==="nonhttp") return "非HTTP"; return ""; }
 function hhmmss(ts){ var d = new Date((ts || Date.now()/1000) * 1000); function p(n){ return n < 10 ? "0"+n : ""+n; } return p(d.getHours())+":"+p(d.getMinutes())+":"+p(d.getSeconds()); }
 
 function toast(msg, cls){
@@ -467,6 +468,12 @@ function demoSnapshot(){
     {id:"surface_scan", name:"暴露面巡检", code:"SURFACE SCAN", locked:false, on:true, enforced:true, requires_admin:false, tone:"green",
      desc:"实测本机 0.0.0.0 监听端口，与公网隧道交叉比对，给出真实攻击面。只读常驻。",
      detail: "发现 " + listeners.length + " 个对外监听 · 高危 " + high.length + " · 中危 " + mid.length + " · 上次 " + hhmmss(now)},
+    {id:"tunnel_probe", name:"隧道体检", code:"TUNNEL PROBE", locked:false, on:!!st.tunnel_probe, enforced:!!st.tunnel_probe, requires_admin:false, tone:"cyan",
+     desc:"对每条在线隧道回环探测一次 HTTP：401/403=需令牌（安全）· 200=无鉴权公开响应（告警）· 非HTTP=游戏协议。只读、可随时关掉。",
+     detail: st.tunnel_probe ? ("探测 " + tunnels.filter(function(t){return t.online;}).length + " 条：dsh:401 需令牌✓ · relay:200 公开响应!") : "未启用 · 没有探测每条隧道门后的鉴权姿态"},
+    {id:"relay_guard", name:"中转护栏", code:"RELAY GUARD", locked:false, on:!!st.relay_guard, enforced:!!st.relay_guard, requires_admin:false, tone:"green",
+     desc:"写 guard.json 热生效（不重启 relay）：token 日额度 400k→120k、全局报告 40 份/天、聊天 12 条/分、强制 deviceId。关掉立即恢复。",
+     detail: st.relay_guard ? "护栏已生效并写入 guard.json · relay 热加载，无需重启" : "未启用 · relay 按 config.json 原配额（400k token/天）"},
     {id:"guard_trap", name:"自锁守卫", code:"SELF-LOCK TRAP", locked:true, on:true, enforced:true, requires_admin:false, tone:"amber",
      desc:"防外部诱导关闭：仅回环 + Host 白名单 + 一次性会话令牌 + 同源校验 + 蜜罐路径；任何越权尝试触发 120s 自锁。",
      detail: "永久武装 LOCKED · 已拦截 " + st.incidents + " 次违规尝试" + (lockdown ? (" · 自锁中 " + Math.ceil(st.lockdownUntil - now) + "s") : "")},
@@ -487,7 +494,7 @@ function demoSnapshot(){
 }
 function initDemo(){
   DEMO = true;
-  demoState = {master:false, elevated:true, port_fence:false, legacy_remote:false, tunnel_watch:false,
+  demoState = {master:false, elevated:true, port_fence:false, legacy_remote:false, tunnel_watch:false, tunnel_probe:false, relay_guard:false,
     incidents:0, seq:0, lockdownUntil:0, policyPorts:{pf:[445,135,139,5040,5357,7680,59869,39171,39172,39173,7790], lr:[3389,4899]}};
   $("bDemo").style.display = "inline-flex";
   pushEvent("INFO", "AEGIS 演示核心上线 · 数据为示意样本，未连接本机服务");
@@ -518,13 +525,15 @@ function demoAct(path, body){
   if (st.lockdownUntil > now){ toast("自锁生效中，拒绝变更", "bad"); return; }
   if (path === "/api/master"){
     st.master = !!body.on;
-    st.port_fence = st.master; st.tunnel_watch = st.master;
-    pushEvent(st.master ? "INFO" : "CRIT", st.master ? "总闸：防御协议已启动（端口护栏 + 隧道哨兵 + 巡检）" : "总闸：防御已解除，全部模块关闭");
+    st.port_fence = st.master; st.tunnel_watch = st.master; st.tunnel_probe = st.master; st.relay_guard = st.master;
+    pushEvent(st.master ? "INFO" : "CRIT", st.master ? "总闸：防御协议已启动（端口护栏 + 隧道哨兵 + 隧道体检 + 中转护栏 + 巡检）" : "总闸：防御已解除，全部模块关闭");
   } else if (path === "/api/module"){
     if (body.id === "port_fence") st.port_fence = !!body.on;
     if (body.id === "legacy_remote") st.legacy_remote = !!body.on;
     if (body.id === "tunnel_watch") st.tunnel_watch = !!body.on;
-    var core = st.port_fence && st.tunnel_watch;
+    if (body.id === "tunnel_probe") st.tunnel_probe = !!body.on;
+    if (body.id === "relay_guard") st.relay_guard = !!body.on;
+    var core = st.port_fence && st.tunnel_watch && st.tunnel_probe && st.relay_guard;
     st.master = core;
     pushEvent(body.on ? "INFO" : "WARN", "模块 " + body.id + " → " + (body.on ? "开启" : "关闭"));
   } else if (path === "/api/scan"){
@@ -798,7 +807,7 @@ function renderTopo(){
     }
     out.push('<circle cx="' + rx + '" cy="' + yy + '" r="3" fill="' + col + '"/>');
     out.push('<text x="' + (rx + 14) + '" y="' + (yy - 2) + '" fill="' + (t.online ? "#d7f6ff" : "#3a5b66") + '" font-size="11.5" letter-spacing=".5">' + esc(t.name) + '</text>');
-    out.push('<text x="' + (rx + 14) + '" y="' + (yy + 12) + '" fill="#5f8c9c" font-size="9.5">:' + esc(t.local_port) + ' ← 公网 :' + esc(t.remote || "?") + ' · ' + esc(t.tag) + '</text>');
+    out.push('<text x="' + (rx + 14) + '" y="' + (yy + 12) + '" fill="#5f8c9c" font-size="9.5">:' + esc(t.local_port) + ' ← 公网 :' + esc(t.remote || "?") + ' · ' + esc(t.tag) + (t.probe ? ' · ' + esc(probeLabel(t.probe)) : '') + '</text>');
     if (t.risk !== "ok" && t.online){
       out.push('<circle cx="' + (rx - 10) + '" cy="' + yy + '" r="4" fill="' + col + '" filter="url(#glowC)"/>');
     }
