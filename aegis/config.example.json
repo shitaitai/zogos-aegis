@@ -1,0 +1,60 @@
+{
+  "_comment": "复制为 config.json 使用；tunnel_baseline 填你自己的隧道 name + local_port 作为白名单",
+  "port": 8788,
+  "bind": "127.0.0.1",
+  "watch_interval": 25,
+  "sakurafrp_config": "C:\\ProgramData\\SakuraFrpService\\config.json",
+  "policy": {
+    "port_fence": {
+      "ports": [
+        445,
+        135,
+        139,
+        5040,
+        5357,
+        7680,
+        59869,
+        39171,
+        39172,
+        39173,
+        7790
+      ]
+    },
+    "legacy_remote": {
+      "ports": [
+        3389,
+        4899
+      ]
+    },
+    "tunnel_watch": {
+      "bad_ports": [
+        3389,
+        4899,
+        445,
+        135,
+        139,
+        8788,
+        8777
+      ],
+      "bad_names": []
+    }
+  },
+  "tunnel_baseline": [
+    {
+      "name": "dsh",
+      "local_port": 3080
+    },
+    {
+      "name": "astra_feedback",
+      "local_port": 8780
+    },
+    {
+      "name": "otherworld7788",
+      "local_port": 7788
+    },
+    {
+      "name": "mc1",
+      "local_port": 25565
+    }
+  ]
+}
