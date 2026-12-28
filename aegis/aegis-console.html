@@ -662,7 +662,7 @@ function pollEvents(){
 var INTEL = null;
 function demoIntel(){
   var now = Date.now() / 1000;
-  return {admin:true, auto_block_score:70, total:2, blocked:1, marked:1, items:[
+  return {admin:true, auto_block_score:70, total:2, blocked:1, marked:1, traps:[{name:"ZOGOS.txt", status:"ok", changed_ts:0}], items:[
     {ip:"203.0.113.47", kind:"public", via:"forwarded-head", score:85, hits:3, status:"blocked", fw:true, block_left:2980,
      tags:["转发头自称"],
      geo:{country:"荷兰", regionName:"北荷兰", city:"阿姆斯特丹", isp:"Example Hosting", as:"AS64500 ExampleNet", hosting:true, proxy:false, src:"DEMO"},
@@ -676,9 +676,15 @@ function renderTrace(d){
   if (!d) return;
   INTEL = d;
   var sum = $("traceSum"); if (!sum) return;
+  var trapTxt = (d.traps || []).map(function(t){
+    var lab = t.status === "ok" ? "✔ 完好" : t.status === "unknown" ? "…" : t.status === "tampered" ? "⚠ 被改动" : t.status === "missing" ? "✖ 被删除" : t.status;
+    var col = (t.status === "ok" || t.status === "unknown") ? "#7ee7ff" : "#ff6b8a";
+    return '靶子文件 <b style="color:' + col + '">' + esc(t.name) + '</b> ' + lab;
+  }).join("　");
   sum.innerHTML = '在档线索 <b>' + (d.total || 0) + '</b>　已截断 <b class="hot">' + (d.blocked || 0) + '</b>　已标记 <b class="warn">' + (d.marked || 0) + '</b>　自动截断阈值 <b>' + (d.auto_block_score || 70) + '</b>　' +
     (DEMO ? '<span class="warn">DEMO 演示数据 · 非真实防护</span>'
-          : (d.admin ? '<span style="color:#7ee7ff">管理员：截断立即写防火墙</span>' : '<span class="warn">当前非管理员：截断记为「待提权」</span>'));
+          : (d.admin ? '<span style="color:#7ee7ff">管理员：截断立即写防火墙</span>' : '<span class="warn">当前非管理员：截断记为「待提权」</span>')) +
+    (trapTxt ? '　' + trapTxt : '');
   var hint = $("traceHint");
   if (hint) hint.textContent = DEMO ? "演示数据 · 非真实防护" : "守卫拦截 / 蜜标命中 → 反查 IP 归属与风险 → 超阈值自动截断并标记";
   var tb = $("traceBody"); if (!tb) return;
