@@ -13,6 +13,7 @@ ZOGOS AEGIS // 公网穿透暴露面防御中枢
 """
 import ctypes
 import csv
+import hashlib
 import http.client
 import io
 import ipaddress
@@ -33,6 +34,7 @@ CFG_PATH = os.path.join(HERE, "config.json")
 STATE_PATH = os.path.join(HERE, "aegis_state.json")
 EVENTS_PATH = os.path.join(HERE, "aegis_events.jsonl")
 TRACE_PATH = os.path.join(HERE, "aegis_intel.json")
+TRAP_PATH = os.path.join(HERE, "aegis_trap.json")
 HTML_PATH = os.path.join(HERE, "Aegis控制台.html")
 KEY_PATH = os.path.join(HERE, "aegis_control.key")
 CONTROL_KEY = ""
@@ -61,10 +63,13 @@ DEFAULT_CFG = {
         "relay_db": r"D:\astra87\relay\relay.db",
         "import_relay": True,
         "honeypot_paths": ["/__canary", "/__trap", "/api/__canary", "/api/__trap"],
+        "trap_files": [r"C:\Users\85190\Desktop\ZOGOS.txt"],
+        "bait_tokens": ["ocgw-zogos-", "zogos_9a0f5e2c", "zogos-2b8d6e1f", "zogos-77e1a0c3"],
         "geo_api": "http://ip-api.com/json/{ip}?fields=status,message,country,regionName,city,isp,org,as,mobile,proxy,hosting,query&lang=zh-CN"
     }
 }
 INTEL = {"ips": {}}
+TRAP = {"files": {}}
 _last_relay_import = [0.0]
 
 CORE_MODULES = ("port_fence", "tunnel_watch", "tunnel_probe", "relay_guard")
@@ -539,6 +544,10 @@ def worker():
         try:
             refresh()
             trace_maintain()
+            try:
+                trap_check()
+            except Exception:
+                pass
             if time.time() - _last_defender_check[0] > 120:
                 DEFENDER.update(scan_defender())
                 _last_defender_check[0] = time.time()
@@ -894,6 +903,74 @@ def trace_import_relay(db_path):
                 threading.Thread(target=_trace_enrich, args=(ip,), daemon=True).start()
 
 
+def _sha256_file(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for ch in iter(lambda: f.read(65536), b""):
+            h.update(ch)
+    return h.hexdigest()
+
+
+def _trap_stat(p):
+    st = os.stat(p)
+    return {"sha256": _sha256_file(p), "size": st.st_size, "mtime": st.st_mtime, "atime": st.st_atime}
+
+
+def trap_init():
+    st = _load_json(TRAP_PATH, None)
+    if isinstance(st, dict) and isinstance(st.get("files"), dict):
+        TRAP["files"] = st["files"]
+    for p in (_trace_cfg().get("trap_files") or []):
+        if p not in TRAP["files"] and os.path.isfile(p):
+            try:
+                with LOCK:
+                    TRAP["files"][p] = dict(_trap_stat(p), status="ok", changed_ts=0)
+                add_event("INFO", "蜜罐靶子文件入册：%s（sha256 %s…）" % (p, TRAP["files"][p]["sha256"][:12]))
+            except Exception:
+                pass
+    _save_json(TRAP_PATH, TRAP)
+
+
+def trap_check():
+    """蜜罐靶子文件巡检：内容/大小/mtime 被动过 → CRIT 事件；被删 → CRIT；atime 变化 → WARN（若系统启用）。"""
+    for p in list(_trace_cfg().get("trap_files") or []):
+        with LOCK:
+            rec = dict(TRAP["files"].get(p) or {})
+        if not os.path.isfile(p):
+            if rec and rec.get("status") != "missing":
+                with LOCK:
+                    rec.update(status="missing", changed_ts=time.time())
+                    TRAP["files"][p] = rec
+                _save_json(TRAP_PATH, TRAP)
+                add_event("CRIT", "蜜罐靶子文件被删除/移走：%s" % p, force_log=True)
+            continue
+        try:
+            cur = _trap_stat(p)
+        except Exception:
+            continue
+        if not rec:
+            with LOCK:
+                TRAP["files"][p] = dict(cur, status="ok", changed_ts=0)
+            _save_json(TRAP_PATH, TRAP)
+            add_event("INFO", "蜜罐靶子文件入册：%s" % p)
+            continue
+        changed = (cur["sha256"] != rec.get("sha256") or cur["size"] != rec.get("size")
+                   or abs(cur["mtime"] - float(rec.get("mtime") or 0)) > 1.0)
+        # atime 读取检测默认关闭：AEGIS 自己算 sha256 也会刷新 atime 造成自触发误报
+        read_hit = (bool(_trace_cfg().get("trap_atime")) and (not changed) and rec.get("atime")
+                    and cur["atime"] > float(rec["atime"]) + 1.0)
+        if changed:
+            with LOCK:
+                TRAP["files"][p] = dict(cur, status="tampered", changed_ts=time.time())
+            _save_json(TRAP_PATH, TRAP)
+            add_event("CRIT", "蜜罐靶子文件被改动：%s（内容/大小/修改时间变了）" % p, force_log=True)
+        elif read_hit:
+            with LOCK:
+                TRAP["files"][p]["atime"] = cur["atime"]
+            _save_json(TRAP_PATH, TRAP)
+            add_event("WARN", "蜜罐靶子文件被读取（atime 变化）：%s" % p)
+
+
 def trace_public():
     """给 UI 的列表视图（按风险 + 最近活跃排序）。"""
     order = {"blocked": 0, "marked": 1, "watched": 2}
@@ -905,10 +982,17 @@ def trace_public():
             r["block_left"] = max(0, int(float(r.get("block_until") or 0) - now)) if r.get("status") == "blocked" else 0
             items.append(r)
     items.sort(key=lambda x: (order.get(x.get("status"), 3), -int(x.get("score", 0)), -float(x.get("last", 0))))
+    with LOCK:
+        traps = []
+        for p in (_trace_cfg().get("trap_files") or []):
+            r = TRAP["files"].get(p) or {}
+            traps.append({"name": os.path.basename(p), "path": p, "status": r.get("status", "unknown"),
+                          "changed_ts": r.get("changed_ts", 0)})
     return {"items": items[:60], "total": len(items),
             "blocked": sum(1 for x in items if x.get("status") == "blocked"),
             "marked": sum(1 for x in items if x.get("status") == "marked"),
-            "admin": is_admin(), "auto_block_score": int(_trace_cfg().get("auto_block_score", 70))}
+            "admin": is_admin(), "auto_block_score": int(_trace_cfg().get("auto_block_score", 70)),
+            "traps": traps}
 
 
 # ------------------------------------------------------------------ 请求处理
@@ -1137,6 +1221,15 @@ class Handler(BaseHTTPRequestHandler):
                 "ua": self.headers.get("User-Agent", "")[:200],
                 "xff": self.headers.get("X-Forwarded-For", "")[:160],
                 "xreal": self.headers.get("X-Real-IP", "")[:80]}
+        # 蜜标凭证闸门：谁拿着靶子文件 ZOGOS.txt 里的假密钥来敲门 → 直接判入侵
+        bait_blob = " ".join([self.headers.get("X-Aegis-Key", ""), self.headers.get("X-Aegis-Token", ""),
+                              self.headers.get("User-Agent", ""), self.headers.get("Cookie", ""),
+                              self.headers.get("Authorization", "")]).lower()
+        for _bt in (_trace_cfg().get("bait_tokens") or []):
+            if _bt and str(_bt).lower() in bait_blob:
+                incident("使用蜜罐靶子文件 ZOGOS 里的假凭证（token=%s…）" % str(_bt)[:14], meta=meta, weight=85, force_block=True)
+                self._json(403, {"ok": False, "error": "forbidden: bait credential"})
+                return False
         if ra not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
             incident("非回环来源 %s 访问 %s" % (ra, self.path), meta=meta, weight=50)
             self._json(403, {"ok": False, "error": "forbidden: non-loopback client"})
@@ -1314,6 +1407,7 @@ def main():
     ti = _load_json(TRACE_PATH, None)
     if isinstance(ti, dict) and isinstance(ti.get("ips"), dict):
         INTEL["ips"] = ti["ips"]
+    trap_init()
     port = int(CFG.get("port", 8788))
     for h in ("127.0.0.1:%d" % port, "localhost:%d" % port, "[::1]:%d" % port):
         ALLOWED_HOSTS.add(h.lower())
