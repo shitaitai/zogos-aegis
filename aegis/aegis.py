@@ -13,11 +13,13 @@ ZOGOS AEGIS // 公网穿透暴露面防御中枢
 """
 import ctypes
 import csv
+import http.client
 import io
 import json
 import os
 import re
 import secrets
+import socket
 import subprocess
 import sys
 import threading
@@ -41,10 +43,16 @@ DEFAULT_CFG = {
     "policy": {
         "port_fence": {"ports": [445, 135, 139, 5040, 5357, 7680, 59869, 39171, 39172, 39173, 7790]},
         "legacy_remote": {"ports": [3389, 4899]},
-        "tunnel_watch": {"bad_ports": [3389, 4899, 445, 135, 139, 8788, 8777], "bad_names": []}
+        "tunnel_watch": {"bad_ports": [3389, 4899, 445, 135, 139, 8788, 8777], "bad_names": []},
+        "tunnel_probe": {"allowed_open_ports": [], "timeout": 2.5},
+        "relay_guard": {"path": r"D:\astra87\relay\guard.json", "tokensPerDay": 120000,
+                        "sessionsPerDay": 40, "chatPerMinute": 12}
     },
     "tunnel_baseline": []
 }
+
+CORE_MODULES = ("port_fence", "tunnel_watch", "tunnel_probe", "relay_guard")
+ALL_MODULES = CORE_MODULES + ("surface_scan", "legacy_remote")
 
 RISK_LABELS = {
     3389: ("high", "RDP 远程桌面"),
@@ -69,12 +77,14 @@ RISK_LABELS = {
 LOCK = threading.RLock()
 CFG = {}
 STATE = {"master": False, "modules": {"port_fence": False, "legacy_remote": False,
-                                       "tunnel_watch": False, "surface_scan": False}}
+                                       "tunnel_watch": False, "surface_scan": False,
+                                       "tunnel_probe": False, "relay_guard": False}}
 EVENTS = []
 SEQ = 0
 LOCKDOWN_UNTIL = 0.0
 TOKEN = secrets.token_urlsafe(24)
-SNAP = {"tunnels": [], "tunnel_error": None, "listeners": [], "tunnel_checked": 0}
+SNAP = {"tunnels": [], "tunnel_error": None, "listeners": [], "tunnel_checked": 0,
+        "probes": {}, "probe_checked": 0}
 FW_RULES = 0
 INCIDENTS = 0
 LAST_SCAN = 0.0
@@ -265,6 +275,102 @@ def eval_tunnels(raw):
     return out
 
 
+# ------------------------------------------------------------------ 隧道体检（应用层探测，只读）
+
+def _probe_one(port, timeout):
+    """对 127.0.0.1:<port> 发一次 HTTP GET /，判断门后服务的鉴权姿态。"""
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)
+        c.request("GET", "/")
+        r = c.getresponse()
+        code = r.status
+        try:
+            r.read(256)
+        except Exception:
+            pass
+        try:
+            c.close()
+        except Exception:
+            pass
+        if code in (401, 403):
+            return {"state": "auth", "code": code}
+        if code < 400:
+            return {"state": "open", "code": code}
+        return {"state": "err", "code": code}
+    except ConnectionRefusedError:
+        return {"state": "down", "code": 0}
+    except socket.timeout:
+        return {"state": "nonhttp", "code": 0}
+    except ConnectionResetError:
+        return {"state": "nonhttp", "code": 0}
+    except Exception as e:
+        if "refused" in str(e).lower():
+            return {"state": "down", "code": 0}
+        return {"state": "nonhttp", "code": 0}
+
+
+def run_probes(tunnels):
+    """给每条在线隧道打一个应用层体检标签（回环访问 127.0.0.1:<本地端口>）。"""
+    pol = CFG.get("policy", {}).get("tunnel_probe", {})
+    timeout = float(pol.get("timeout", 2.5))
+    out = {}
+    for t in tunnels or []:
+        if not t.get("online"):
+            continue
+        lp = int(t.get("local_port", 0) or 0)
+        if lp <= 0 or lp > 65535:
+            continue
+        out[t["name"]] = _probe_one(lp, timeout)
+    return out
+
+
+def probe_label(p):
+    if not p:
+        return ""
+    st = p.get("state")
+    code = p.get("code") or 0
+    if st == "auth":
+        return "%d 需令牌✓" % code
+    if st == "open":
+        return "%d 公开响应!" % code
+    if st == "err":
+        return "HTTP %d" % code
+    if st == "down":
+        return "本地未监听"
+    if st == "nonhttp":
+        return "非 HTTP/无应答"
+    return str(st)
+
+
+# ------------------------------------------------------------------ relay 护栏开关（写 guard.json，即时生效）
+
+def relay_guard_path():
+    return CFG.get("policy", {}).get("relay_guard", {}).get("path") or r"D:\astra87\relay\guard.json"
+
+
+def apply_relay_guard(on):
+    """AEGIS relay_guard 模块：写 relay 的 guard.json。返回 (ok, detail)。"""
+    pol = CFG.get("policy", {}).get("relay_guard", {})
+    p = relay_guard_path()
+    body = {"enabled": bool(on)}
+    if on:
+        body.update({"tokensPerDay": int(pol.get("tokensPerDay", 120000)),
+                     "sessionsPerDay": int(pol.get("sessionsPerDay", 40)),
+                     "chatPerMinute": int(pol.get("chatPerMinute", 12)),
+                     "by": "ZOGOS-AEGIS"})
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(body, f, ensure_ascii=False)
+        os.replace(p + ".tmp", p)
+        if on:
+            return True, "relay 限流护栏已开：%d token/天 · %d 会话/天 · %d 条/分" % (
+                body["tokensPerDay"], body["sessionsPerDay"], body["chatPerMinute"])
+        return True, "未启用 · relay 按 config.json 原配额（400k token/天）"
+    except Exception as e:
+        return False, "写 guard.json 失败：" + str(e)[:80]
+
+
 # ------------------------------------------------------------------ 暴露面巡检
 
 def _proc_names():
@@ -352,6 +458,29 @@ def refresh(force_scan=False):
     else:
         with LOCK:
             SNAP["tunnel_error"] = None
+    # 隧道体检：只读 HTTP 探测每条在线隧道门后的鉴权姿态
+    with LOCK:
+        tp_on = STATE["modules"].get("tunnel_probe")
+        cur_tunnels = list(SNAP["tunnels"])
+    if tp_on and cur_tunnels:
+        probes = run_probes(cur_tunnels)
+        allowed = set(int(x) for x in CFG.get("policy", {}).get("tunnel_probe", {}).get("allowed_open_ports", []) if str(x).isdigit())
+        with LOCK:
+            SNAP["probes"] = probes
+            SNAP["probe_checked"] = now
+            for t in SNAP["tunnels"]:
+                p = probes.get(t.get("name"))
+                if p is not None:
+                    t["probe"] = p
+            seen = SNAP.setdefault("_probe_warned", set())
+            for t in SNAP["tunnels"]:
+                p = t.get("probe") or {}
+                if t.get("online") and p.get("state") == "open" and int(t.get("local_port", 0)) not in allowed:
+                    key = (t.get("name"), int(t.get("local_port", 0)))
+                    if key not in seen:
+                        seen.add(key)
+                        add_event("WARN", "隧道体检：%s → 本机 %d 无鉴权响应(HTTP %s)，建议加令牌或加白名单" % (
+                            t.get("name"), t.get("local_port"), p.get("code")))
     if ss_on or force_scan:
         lst = scan_listeners()
         with LOCK:
@@ -360,9 +489,14 @@ def refresh(force_scan=False):
 
 
 def worker():
-    # 启动即把防火墙收敛一次（fail-safe：上次开了防御但规则丢了会自动补回）
+    # 启动即把防火墙 / relay 护栏收敛一次（fail-safe：上次开了防御但状态丢了会自动补回）
     try:
         enforce_fw()
+    except Exception:
+        pass
+    try:
+        if STATE["modules"].get("relay_guard"):
+            apply_relay_guard(True)
     except Exception:
         pass
     add_event("INFO", "AEGIS 防御中枢上线 · 控制面 127.0.0.1:%d · 管理员=%s" % (CFG.get("port", 8788), "是" if is_admin() else "否"))
@@ -420,6 +554,44 @@ def build_status():
     lr_on = mods.get("legacy_remote")
     lr_enf = bool(lr_on and admin and fw_rules > 0)
 
+    # 隧道体检统计
+    tp_on = bool(mods.get("tunnel_probe"))
+    allowed_open = set()
+    for x in CFG.get("policy", {}).get("tunnel_probe", {}).get("allowed_open_ports", []):
+        try:
+            allowed_open.add(int(x))
+        except Exception:
+            pass
+    probe_checked = SNAP.get("probe_checked", 0)
+    probed = [t for t in online_t if t.get("probe")]
+    open_tunnels = [t for t in probed if (t.get("probe") or {}).get("state") == "open"
+                    and int(t.get("local_port", 0)) not in allowed_open]
+    auth_tunnels = [t for t in probed if (t.get("probe") or {}).get("state") == "auth"]
+    if not tp_on:
+        tp_detail = "未启用 · 没有探测每条隧道门后的鉴权姿态"
+    elif not probed:
+        tp_detail = "已启用 · 等待下一轮探测（需隧道哨兵在线拿到隧道表）" if not mods.get("tunnel_watch") else "已启用 · 等待探测"
+    else:
+        brief = " · ".join("%s:%s" % (t["name"], probe_label(t.get("probe"))) for t in probed[:6])
+        tp_detail = ("探测 %d 条：需鉴权 %d · 公开响应 %d（告警）· 上次 %s ｜ %s" % (
+            len(probed), len(auth_tunnels), len(open_tunnels),
+            time.strftime("%H:%M:%S", time.localtime(probe_checked or now)), brief))
+    rg_on = bool(mods.get("relay_guard"))
+    gp = relay_guard_path()
+    gp_ok = os.path.isfile(gp)
+    gp_enabled = False
+    try:
+        if gp_ok:
+            with open(gp, "r", encoding="utf-8") as _f:
+                gp_enabled = bool(json.load(_f).get("enabled"))
+    except Exception:
+        pass
+    if rg_on:
+        rg_detail = ("护栏已生效并写入 guard.json" if gp_enabled else "已开启但 guard.json 未落盘（检查 relay 路径）") + " · relay 热加载，无需重启"
+    else:
+        rg_detail = ("未启用 · relay 按 config.json 原配额（400k token/天）" +
+                     ("" if not gp_enabled else " · 注意 guard.json 仍为 enabled"))
+
     modules = [
         {"id": "port_fence", "name": "端口护栏", "code": "PORT FENCE", "locked": False,
          "on": pf_on, "enforced": pf_enf, "requires_admin": True, "tone": "cyan",
@@ -431,6 +603,14 @@ def build_status():
          "desc": "轮询 SakuraFrp 隧道表：白名单核验、高危端口映射告警、新隧道出现即警。只读，不动任何隧道。",
          "detail": (terr if terr else ("在线 %d / 共 %d 条 · 最后核验 %s" % (len(online_t), len(tunnels),
                    time.strftime("%H:%M:%S", time.localtime(SNAP.get("tunnel_checked", 0) or now)))) if mods.get("tunnel_watch") else "未启用 · 公网映射无监控")},
+        {"id": "tunnel_probe", "name": "隧道体检", "code": "TUNNEL PROBE", "locked": False,
+         "on": tp_on, "enforced": tp_on, "requires_admin": False, "tone": "cyan",
+         "desc": "对每条在线隧道回环探测一次 HTTP：401/403=需令牌（安全）· 200=无鉴权公开响应（告警）· 非HTTP=游戏协议。只读、不打扰业务；关掉即停止探测。",
+         "detail": tp_detail},
+        {"id": "relay_guard", "name": "中转护栏", "code": "RELAY GUARD", "locked": False,
+         "on": rg_on, "enforced": bool(rg_on and gp_enabled), "requires_admin": False, "tone": "green",
+         "desc": "走 guard.json 热生效（不重启 relay）：token 日额度 400k→120k、全局报告 40 份/天、聊天 12 条/分、强制 deviceId。关掉立即恢复原配额。",
+         "detail": rg_detail},
         {"id": "surface_scan", "name": "暴露面巡检", "code": "SURFACE SCAN", "locked": False,
          "on": True, "enforced": True, "requires_admin": False, "tone": "green",
          "desc": "实测本机 0.0.0.0 监听端口，与公网隧道交叉比对，给出真实攻击面。只读常驻。",
@@ -439,7 +619,7 @@ def build_status():
         {"id": "guard_trap", "name": "自锁守卫", "code": "SELF-LOCK TRAP", "locked": True,
          "on": True, "enforced": True, "requires_admin": False, "tone": "amber",
          "desc": "防外部诱导关闭：仅回环 + Host 白名单 + 一次性会话令牌 + 同源校验 + 蜜罐路径；任何越权尝试触发 120s 自锁。",
-         "detail": "永久武装 LOCKED · 已拦截 %d 次违规尝试%s" % (incidents, (" · 自锁中 %.0fs" % max(0, lockdown_until - now)) if lockdown_until > now else "")},
+         "detail": "永久武装 LOCKED · 已拦截 %d 次违规尝试%s" % (incidents, (" · 自锁中 %.1fs" % max(0, lockdown_until - now)) if lockdown_until > now else "")},
         {"id": "legacy_remote", "name": "旧式远控封锁", "code": "LEGACY REMOTE", "locked": False,
          "on": lr_on, "enforced": lr_enf, "requires_admin": True, "tone": "red",
          "desc": "封锁 3389（RDP 远程桌面）与 4899（Radmin Server V3）的入站。若你平时用它们远程本机，别开。",
@@ -453,20 +633,23 @@ def build_status():
         level += 2
     if any(t.get("risk") == "danger" for t in online_t):
         level += 3
+    if open_tunnels:
+        level += 1
     if lockdown_until > now:
         level += 2
     if master and admin and not unlocked_high:
         level = max(0, level - 2)
     level = max(0, min(5, level))
     return {
-        "ts": now, "seq": seq, "version": "1.0", "port": CFG.get("port", 8788),
+        "ts": now, "seq": seq, "version": "1.1", "port": CFG.get("port", 8788),
         "elevated": admin, "master": master, "lockdown_until": lockdown_until,
         "modules": modules,
         "stats": {"tunnels_online": len(online_t), "tunnels_total": len(tunnels),
                   "listeners": len(listeners), "high": len(high), "mid": len(mid),
                   "unlocked_risk": len(unlocked_high), "blocked_rules": fw_rules,
                   "blocked_ports": len(blocked_ports), "incidents": incidents,
-                  "events": seq, "threat": level},
+                  "events": seq, "threat": level,
+                  "probed": len(probed), "probe_open": len(open_tunnels), "probe_auth": len(auth_tunnels)},
         "tunnels": tunnels, "tunnel_error": terr, "listeners": listeners,
         "defender": DEFENDER,
         "fw_group": FW_GROUP,
@@ -479,35 +662,39 @@ def set_master(on):
     with LOCK:
         if on:
             STATE["master"] = True
-            STATE["modules"]["port_fence"] = True
-            STATE["modules"]["tunnel_watch"] = True
-            STATE["modules"]["surface_scan"] = True
+            for k in CORE_MODULES + ("surface_scan",):
+                STATE["modules"][k] = True
             # legacy_remote 保持用户自己的选择，不强制打开
         else:
             STATE["master"] = False
             for k in STATE["modules"]:
                 STATE["modules"][k] = False
+        snap_state = dict(STATE["modules"])
         _save_json(STATE_PATH, STATE)
-    add_event("CRIT" if not on else "INFO", "总闸：" + ("防御协议已启动" if on else "防御已解除，全部模块关闭"))
+    add_event("CRIT" if not on else "INFO", "总闸：" + ("防御协议已启动（含隧道体检 + 中转护栏）" if on else "防御已解除，全部模块关闭"))
     enforce_fw()
+    ok, detail = apply_relay_guard(bool(snap_state.get("relay_guard")))
+    add_event("INFO" if ok else "WARN", "relay 护栏：" + detail)
     refresh(force_scan=True)
 
 
 def set_module(mid, on):
-    if mid not in ("port_fence", "legacy_remote", "tunnel_watch", "surface_scan"):
+    if mid not in ALL_MODULES:
         return False, "未知模块"
     with LOCK:
         STATE["modules"][mid] = bool(on)
-        # 手工关掉任一核心模块 -> 总闸不再算“全开”
-        core = ["port_fence", "tunnel_watch"]
-        if STATE["master"] and any(not STATE["modules"].get(k) for k in core):
-            STATE["master"] = False
-        if on and all(STATE["modules"].get(k) for k in core):
+        # 手工关掉任一核心模块 -> 总闸不再算“全开”；核心全开 -> 总闸自动恢复
+        if all(STATE["modules"].get(k) for k in CORE_MODULES):
             STATE["master"] = True
+        elif STATE["master"]:
+            STATE["master"] = False
         _save_json(STATE_PATH, STATE)
     add_event("INFO" if on else "WARN", "模块 %s → %s" % (mid, "开启" if on else "关闭"))
     enforce_fw()
-    if mid == "tunnel_watch" and on:
+    if mid == "relay_guard":
+        ok, detail = apply_relay_guard(bool(on))
+        add_event("INFO" if ok else "WARN", "relay 护栏：" + detail)
+    if mid in ("tunnel_watch", "tunnel_probe") and on:
         refresh()
     return True, "ok"
 
@@ -671,7 +858,7 @@ def main():
     st = _load_json(STATE_PATH, None)
     if isinstance(st, dict) and isinstance(st.get("modules"), dict):
         STATE.update(st)
-        for k in ("port_fence", "legacy_remote", "tunnel_watch", "surface_scan"):
+        for k in ALL_MODULES:
             STATE["modules"].setdefault(k, False)
         if not is_admin():
             # 非管理员启动且重启前占着防御：保留已勾选状态，UI 会如实显示“待提权”
